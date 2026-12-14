@@ -123,6 +123,7 @@
     "typescript": "5.9.3"
   },
   "overrides": {
-    "undici": "$undici"
+    "undici": "$undici",
+    "cross-spawn": "^7.1.1"
   }
 }
