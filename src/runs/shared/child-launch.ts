@@ -7,11 +7,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ChildWatchdogConfig, ChildWatchdogStatusEvent } from "../../watchdog/child-status.ts";
-import type { ThinkingLevel } from "../../shared/model-info.ts";
+import type { ModelInfo, ThinkingLevel } from "../../shared/model-info.ts";
 import { intersectThinkingCeilings } from "../../shared/thinking-ceiling.ts";
 import {
 	resolveChildDepth,
 	type LaunchResolvedChildExtensions,
+	type NestedChildScope,
 	type ResolvedToolBudget,
 	type RunFanoutBudgetDescriptor,
 	type PlacementMachineReference,
@@ -36,7 +37,6 @@ import { createCapturedChildHooks, withChildSessionErrorReporting } from "./chil
 import type { ChildTranscriptWriter } from "../../shared/child-transcript.ts";
 import type { ChildSessionLaunch, ChildSessionStorage } from "./child-session.ts";
 import { createRequiredChildExtensionIdentity, resolveRequiredChildExtensions, type RequiredChildExtensionSnapshot } from "../../shared/required-child-extensions.ts";
-import { DEFAULT_WAIT_TOOL_NAME, waitToolName } from "../../shared/wait-tool-name.ts";
 
 /** Environment variable pi-mcp-adapter reads for the tools a child may expose. */
 export const MCP_DIRECT_TOOLS_ENV = "MCP_DIRECT_TOOLS";
@@ -75,6 +75,8 @@ export interface BuildInProcessChildLaunchInput {
 	sessionEnabled: boolean;
 	sessionDir?: string;
 	sessionFile?: string;
+	/** `sessionFile` is this child's own saved session, restored by a resume or an abort-recovery retry, not a fork. */
+	restoresOwnSession?: boolean;
 	/** Model reference with the thinking suffix already applied. */
 	model?: string;
 	systemPromptMode?: "append" | "replace";
@@ -103,16 +105,16 @@ export interface BuildInProcessChildLaunchInput {
 	childAgentName: string;
 	childIndex: number;
 	nestedRoute?: { rootRunId: string; eventSink: string; controlInbox: string; capabilityToken: string };
+	revivedNestedScopes?: NestedChildScope[];
 	runFanoutBudget?: RunFanoutBudgetDescriptor;
 	structuredOutput?: StructuredOutputRuntime;
 	fast?: boolean;
+	modelInfo?: Pick<ModelInfo, "fullId" | "api">;
 	toolBudget?: ResolvedToolBudget;
 	permissionRules?: PermissionRules;
 	permissionAuditPath?: string;
 	childWatchdog?: ChildWatchdogConfig;
 	watchdogStatus?: (event: ChildWatchdogStatusEvent) => void;
-	waitToolEnabled?: boolean;
-	waitToolDefaultTimeoutMs?: number;
 	allowNestedSubagents?: boolean;
 	descendantAllowedAgents?: string[];
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
@@ -143,7 +145,6 @@ export interface InProcessChildLaunch {
 	session: Omit<ChildSessionLaunch, "onExtensionError">;
 	capture: InProcessChildCapture;
 	launchResolvedExtensions: LaunchResolvedChildExtensions;
-	warnings: string[];
 	capabilityAudit?: SubagentCapabilityAudit;
 }
 
@@ -208,7 +209,9 @@ export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput)
 		excludeTools: input.excludeTools,
 		allowNestedSubagents: input.allowNestedSubagents,
 		extensions: input.extensions,
-		subagentOnlyExtensions: input.subagentOnlyExtensions,
+		// A placed child runs the machine's own Pi, which resolves the same agent and loads its
+		// subagentOnlyExtensions from the machine's configured packages; nothing is transferred.
+		subagentOnlyExtensions: input.machine ? undefined : input.subagentOnlyExtensions,
 		requiredExtensions,
 		mcpDirectTools: input.mcpDirectTools,
 		builtinMcpTools: input.builtinMcpTools,
@@ -216,7 +219,7 @@ export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput)
 		requireReadTool: input.requireReadTool,
 		structuredOutput: Boolean(input.structuredOutput),
 		fast: input.fast,
-		model: input.model,
+		modelInfo: input.modelInfo,
 		capabilityCeiling: capabilityCeilingForPlanning,
 		inheritedCapabilityCeiling: inheritedCeiling,
 		agentName: input.childAgentName,
@@ -277,6 +280,7 @@ export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput)
 		...(supervisorDir ? { supervisorChannelDir: supervisorDir } : {}),
 		...(nestedRoute ? { nestedRoute } : {}),
 		...(fanout && parentRunId ? { nestedParent: { parentRunId, parentChildIndex, depth: parentDepth, path: parentPath } } : {}),
+		...(nestedRoute && input.revivedNestedScopes?.length ? { revivedNestedScopes: input.revivedNestedScopes } : {}),
 		...(fanout && (input.runFanoutBudget ?? inherited?.runFanoutBudget) ? { runFanoutBudget: input.runFanoutBudget ?? inherited?.runFanoutBudget } : {}),
 		depth: childDepth.depth,
 		maxDepth: childDepth.maxDepth,
@@ -291,11 +295,6 @@ export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput)
 		...(input.toolBudget ? { toolBudget: input.toolBudget } : {}),
 		...(input.childWatchdog ? { childWatchdog: input.childWatchdog } : {}),
 		...(input.watchdogStatus ? { watchdogStatus: input.watchdogStatus } : {}),
-		waitTool: {
-			enabled: input.waitToolEnabled ?? true,
-			...(input.waitToolDefaultTimeoutMs !== undefined ? { defaultTimeoutMs: input.waitToolDefaultTimeoutMs } : {}),
-			...(waitToolName() !== DEFAULT_WAIT_TOOL_NAME ? { name: waitToolName() } : {}),
-		},
 		...(input.structuredOutput
 			? {
 				structuredOutput: {
@@ -316,7 +315,7 @@ export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput)
 			: {}),
 		...(toolPlan.requiredChildTools.length > 0 ? { requiredTools: toolPlan.requiredChildTools } : {}),
 		...(toolPlan.effectiveMcpTools.length > 0 ? { mcpDirectTools: toolPlan.effectiveMcpTools } : {}),
-		fast: input.fast === true,
+		...(input.fast !== undefined ? { fast: input.fast } : {}),
 	};
 	const capturedHooks = createCapturedChildHooks(config);
 
@@ -334,10 +333,12 @@ export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput)
 		: undefined;
 	const session: Omit<ChildSessionLaunch, "onExtensionError"> = {
 		cwd: input.cwd,
+		...(input.sessionName?.trim() ? { tabTitle: input.sessionName.trim() } : {}),
 		...(input.machine ? { machine: input.machine } : {}),
 		...(input.projectTrusted !== undefined ? { projectTrusted: input.projectTrusted } : {}),
 		...(input.machine ? { remoteResources: { agent: input.childAgentName, ...(input.remoteSkillNames ? { skills: input.remoteSkillNames } : {}), ...(input.remoteReads !== undefined ? { reads: input.remoteReads } : {}), ...(toolPlan.explicitToolAllowlist ? { toolCeiling: [...toolPlan.effectiveToolAllowlist] } : toolPlan.capabilityCeiling?.allowedTools ? { toolCeiling: [...toolPlan.capabilityCeiling.allowedTools] } : {}), ...(input.acceptancePrompt ? { acceptancePrompt: input.acceptancePrompt } : {}) } } : {}),
 		storage: childStorage(input),
+		...(input.restoresOwnSession ? { restoresOwnSession: true } : {}),
 		...(input.parentSessionFile ? { parentSessionFile: input.parentSessionFile } : {}),
 		...(input.model ? { model: input.model } : {}),
 		...(toolPlan.explicitToolAllowlist ? { tools: toolPlan.effectiveToolAllowlist } : {}),
@@ -370,7 +371,6 @@ export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput)
 			finalDrainHeld: capturedHooks.finalDrainHeld,
 		},
 		launchResolvedExtensions,
-		warnings: toolPlan.warnings,
 		...(toolPlan.capabilityAudit ? { capabilityAudit: toolPlan.capabilityAudit } : {}),
 	};
 }
